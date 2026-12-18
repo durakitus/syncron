@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use colored::*;
 use dashmap::DashMap;
-use filetime::FileTime;
 use ignore::WalkBuilder;
 use indicatif::{ProgressBar, ProgressStyle};
 use redb::{Database, ReadableTable, TableDefinition};
@@ -11,6 +10,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 const STATE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("sync_state");
 
@@ -136,17 +136,33 @@ fn scan_directory(root: &Path) -> Arc<DashMap<String, FileMeta>> {
                 && entry.file_type().is_some_and(|kind| kind.is_file())
                 && let (Ok(rel_path), Ok(sys_meta)) =
                     (entry.path().strip_prefix(&root_reference), entry.metadata())
+                && let Ok(modified) = sys_meta.modified()
             {
-                let ft = FileTime::from_last_modification_time(&sys_meta);
+                let (seconds, nanos) = match modified.duration_since(UNIX_EPOCH) {
+                    Ok(duration) => (duration.as_secs() as i64, duration.subsec_nanos()),
+                    Err(error) => {
+                        let duration = error.duration();
+                        let secs = -(duration.as_secs() as i64)
+                            - if duration.subsec_nanos() > 0 { 1 } else { 0 };
+                        let nsec = if duration.subsec_nanos() > 0 {
+                            1_000_000_000 - duration.subsec_nanos()
+                        } else {
+                            0
+                        };
+                        (secs, nsec)
+                    }
+                };
+
                 map_reference.insert(
                     rel_path.to_string_lossy().to_string(),
                     FileMeta {
                         size: sys_meta.len(),
-                        seconds: ft.unix_seconds(),
-                        nanos: ft.nanoseconds(),
+                        seconds,
+                        nanos,
                     },
                 );
             }
+
             ignore::WalkState::Continue
         })
     });
@@ -298,7 +314,9 @@ fn prune_empty_directories(root: &Path, statistics: &SyncStats) -> Result<()> {
     let entries = match fs::read_dir(root) {
         Ok(e) => e,
         Err(_) => {
-            statistics.errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            statistics
+                .errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
     };
@@ -311,13 +329,19 @@ fn prune_empty_directories(root: &Path, statistics: &SyncStats) -> Result<()> {
     }
 
     if let Ok(mut entries) = fs::read_dir(root)
-        && entries.next().is_none() && root.parent().is_some() {
-            if fs::remove_dir(root).is_err() {
-                statistics.errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            } else {
-                statistics.deleted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+        && entries.next().is_none()
+        && root.parent().is_some()
+    {
+        if fs::remove_dir(root).is_err() {
+            statistics
+                .errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            statistics
+                .deleted
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
     Ok(())
 }
 
